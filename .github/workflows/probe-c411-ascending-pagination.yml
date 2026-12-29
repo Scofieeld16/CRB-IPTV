@@ -1,0 +1,79 @@
+name: Probe C411 ascending pagination stability
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: crb-c411-ascending-pagination-probe
+  cancel-in-progress: false
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Test ascending order and page stability
+        env:
+          C411_API_KEY: ${{ secrets.C411_API_KEY }}
+        run: |
+          node --input-type=module <<'NODE'
+          const key = process.env.C411_API_KEY?.trim();
+          if (!key) throw new Error('C411_API_KEY is absent.');
+          const base = 'https://c411.org/api/';
+          const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+          let lastRequest = 0;
+          async function get(kind, page) {
+            const wait = 4300 - (Date.now() - lastRequest);
+            if (wait > 0) await pause(wait);
+            const url = new URL('torrents', base);
+            for (const [k, v] of Object.entries({ page, perPage: 100, viewMode: 'flat', category: 1, subcat: kind === 'movies' ? 6 : 7, year: 2026, sortBy: 'createdAt', sortOrder: 'asc' })) url.searchParams.set(k, String(v));
+            lastRequest = Date.now();
+            const response = await fetch(url, { headers: { Accept: 'application/json', Authorization: `Bearer ${key}` }, signal: AbortSignal.timeout(30000) });
+            if (!response.ok) throw new Error(`C411 HTTP ${response.status} (${kind}, page ${page}).`);
+            const payload = await response.json();
+            if (!Array.isArray(payload.data) || !payload.meta || Number(payload.meta.page) !== page) throw new Error(`Unexpected response (${kind}, page ${page}).`);
+            return payload;
+          }
+          const ids = rows => rows.map(row => String(row?.id ?? '').trim());
+          const date = row => Date.parse(row?.createdAt || '') || 0;
+          for (const kind of ['movies', 'shows']) {
+            const first = await get(kind, 1);
+            const totalPages = Number(first.meta.totalPages);
+            if (totalPages < 2) throw new Error(`Not enough pages to test ${kind}: ${totalPages}.`);
+            const firstIds = ids(first.data);
+            if (firstIds.some(id => !id) || new Set(firstIds).size !== firstIds.length) throw new Error(`Invalid IDs on ${kind} page 1.`);
+            if (date(first.data[0]) > date(first.data[first.data.length - 1])) throw new Error(`createdAt is not ascending within ${kind} page 1.`);
+
+            const second = await get(kind, 2);
+            const secondIds = ids(second.data);
+            if (firstIds.some(id => secondIds.includes(id))) throw new Error(`Overlap between ${kind} pages 1 and 2.`);
+            if (second.data.length && date(first.data[first.data.length - 1]) > date(second.data[0])) throw new Error(`createdAt order breaks between ${kind} pages 1 and 2.`);
+
+            const firstAgain = await get(kind, 1);
+            const firstAgainIds = ids(firstAgain.data);
+            if (firstIds.length !== firstAgainIds.length || firstIds.some((id, i) => id !== firstAgainIds[i])) throw new Error(`${kind} page 1 changed during the probe.`);
+
+            const tailPage = totalPages;
+            const tailBefore = await get(kind, tailPage);
+            const tailBeforeIds = ids(tailBefore.data);
+            const tailAfter = await get(kind, tailPage);
+            const tailAfterIds = ids(tailAfter.data);
+            if (tailAfterIds.length < tailBeforeIds.length || tailBeforeIds.some((id, i) => tailAfterIds[i] !== id)) throw new Error(`${kind} ascending tail is not append-stable.`);
+
+            console.log(`[${kind}] PASS: total=${first.meta.total}; pages=${totalPages}; page1 stable; pages1/2 disjoint; createdAt ascending; tail prefix stable (${tailBeforeIds.length} -> ${tailAfterIds.length}).`);
+          }
+          console.log('Ascending pagination probe passed. No catalog files were generated or published.');
+          NODE
