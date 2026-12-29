@@ -30,8 +30,9 @@ jobs:
         env:
           C411_API_KEY: ${{ secrets.C411_API_KEY }}
           TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
-          # Première passe volontairement légère : 1 page films + 1 page séries.
-          # Le workflow revient toutes les 6 h ; les anciens titres restent fusionnés.
+          # Un bloc de 100 résultats par catégorie et par cycle.
+          # Les offsets sont conservés dans catalog/indexer-state.json : le scan avance
+          # progressivement dans les milliers de publications C411 sans refaire la même page.
           C411_INDEX_PAGES: '1'
           C411_MIN_INTERVAL_MS: '30000'
           C411_MAX_429_RETRIES: '2'
@@ -42,9 +43,9 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add catalog/availability.json catalog/manifest.json
+          git add catalog/availability.json catalog/manifest.json catalog/indexer-state.json
           if git diff --cached --quiet; then
-            echo "Catalogue inchangé ou C411 temporairement limité ; aucune publication nécessaire."
+            echo "Catalogue inchangé ou C411 temporairement limité ; le curseur de pagination est quand même conservé si une page a été lue."
           else
             git commit -m "chore(catalog): refresh shared C411 availability"
             git push origin HEAD:main

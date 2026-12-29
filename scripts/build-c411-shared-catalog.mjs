@@ -24,7 +24,10 @@ const C411_MAX_429_RETRIES = envInt('C411_MAX_429_RETRIES', 2, 0, 4);
 const C411_RETRY_BASE_MS = envInt('C411_RETRY_BASE_MS', 120_000, 10_000, 600_000);
 const C411_MAX_RETRY_WAIT_MS = envInt('C411_MAX_RETRY_WAIT_MS', 300_000, 10_000, 900_000);
 const MAX_TMDB_LOOKUPS = envInt('TMDB_INDEX_LIMIT', 100, 1, 250);
-const MAX_CATALOG_ITEMS = 1_500;
+// L'ancien index a déjà traité la première page (offset 0) : démarrer à 100 évite de la relire.
+const INITIAL_OFFSET = envInt('C411_INITIAL_OFFSET', PAGE_SIZE, 0, 1_000_000);
+const MAX_CATALOG_ITEMS = 5_000;
+const INDEXER_STATE_FILE = path.join(OUT, 'indexer-state.json');
 let lastC411Request = 0;
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -85,7 +88,13 @@ function parseTorznab(xml) {
       peers: Number(attributes.peers || 0) || 0,
     });
   }
-  return rows;
+  // Torznab expose généralement le total sous <newznab:response total="..." />.
+  // Certaines passerelles renvoient aussi OpenSearch totalResults. On accepte les deux.
+  const responseTag = xml.match(/<(?:[\w.-]+:)?response\b[^>]*>/i)?.[0] || '';
+  const responseTotal = Number(attr(responseTag, 'total'));
+  const totalNode = Number(xml.match(/<(?:[\w.-]+:)?totalResults[^>]*>(\d+)<\//i)?.[1] || 0);
+  const total = Number.isFinite(responseTotal) && responseTotal > 0 ? responseTotal : totalNode;
+  return { rows, total: Number.isFinite(total) ? total : 0 };
 }
 
 function parseRelease(title, kind) {
@@ -96,7 +105,7 @@ function parseRelease(title, kind) {
   prefix = prefix.split(/\s(?:S\d{1,2}(?:E\d+)?|\d{1,2}x\d{1,2}|saison|season|int[eé]grale|integrale|complete|multi|vff|vfq|vfi|vf2?|truefrench|french|vostfr|2160p|1080p|720p|480p|web(?:rip|-dl)?|bluray|hdtv|bdrip|x26[45]|h26[45])\b/i)[0];
   const name = prefix.trim();
   const lower = text.toLowerCase();
-  const french = /\b(vf|vff|vfq|vfi|vf2|french|truefrench|multi)\b/.test(lower);
+  const french = /\b(vf|vff|vfq|vfi|vf2|french|truefrench|multi|vostfr|vostf|subfrench)\b/.test(lower);
   const english = /\b(eng|english)\b/.test(lower);
   const other = /\b(german|italian|spanish|castellano|hindi|russian|korean|japanese)\b/.test(lower);
   const isSeasonPack = kind === 'shows' && /\b(saison|season|integrale|intégrale|complete|complet|S\d{1,2})\b/i.test(text);
@@ -187,7 +196,9 @@ async function resolveTmdb(kind, release) {
   const language = String(result.original_language || '').toLowerCase();
   const fr = parsed.french || (!parsed.english && !parsed.other && language === 'fr');
   const en = parsed.english || (!parsed.french && !parsed.other && language === 'en');
-  if (!fr && !en) return null;
+  // Conserver aussi les titres en VO/autres langues : l'index doit refléter les titres C411,
+  // pas uniquement les releases marquées VF/ENG. La langue reste renseignée pour le filtrage UI.
+  const other = parsed.other || (!fr && !en);
   return {
     id: Number(result.id),
     ...(kind === 'movies' ? {
@@ -207,7 +218,7 @@ async function resolveTmdb(kind, release) {
     poster_path: result.poster_path || null,
     backdrop_path: result.backdrop_path || null,
     overview: String(result.overview || '').slice(0, 300),
-    availability: { fr, en, seeders: release.seeders, seasonPack: parsed.isSeasonPack },
+    availability: { fr, en, other, originalLanguage: language, seeders: release.seeders, seasonPack: parsed.isSeasonPack },
     lastSeenAt: new Date().toISOString(),
   };
 }
@@ -227,15 +238,18 @@ async function mapPool(items, limit, fn) {
   return output;
 }
 
-async function buildKind(kind) {
+async function buildKind(kind, startOffset = 0) {
   const releases = [];
   const seen = new Set();
   let pagesRead = 0;
   let rateLimited = false;
+  let nextOffset = startOffset;
+  let lastOffsetRead = null;
+  let offset = startOffset;
   for (let page = 0; page < PAGES_PER_KIND; page++) {
-    let rows;
+    let result;
     try {
-      rows = await fetchC411(kind, page * PAGE_SIZE);
+      result = await fetchC411(kind, offset);
       pagesRead++;
     } catch (error) {
       if (error instanceof C411RateLimitError) {
@@ -245,6 +259,13 @@ async function buildKind(kind) {
       }
       throw error;
     }
+    const rows = result.rows;
+    lastOffsetRead = offset;
+    // Avancer du nombre réellement reçu, pas de la taille demandée : certains indexeurs
+    // plafonnent la réponse à 25/50 éléments même quand limit=100. Si le total est connu,
+    // il détermine la fin ; sinon, une page vide termine le parcours proprement.
+    const hasMore = rows.length > 0 && (result.total > 0 ? offset + rows.length < result.total : true);
+    nextOffset = hasMore ? offset + rows.length : 0;
     for (const row of rows) {
       const parsed = parseRelease(row.title, kind);
       if (!parsed.normalized) continue;
@@ -259,9 +280,11 @@ async function buildKind(kind) {
         releases.push({ ...row, key, seeders: row.seeders, french: parsed.french, english: parsed.english });
       }
     }
-    console.log(`[C411] ${kind}: page ${page + 1}/${PAGES_PER_KIND}, ${rows.length} publications.`);
-    if (rows.length < PAGE_SIZE) break;
+    console.log(`[C411] ${kind}: offset ${offset}, page ${page + 1}/${PAGES_PER_KIND}, ${rows.length} publications${result.total ? ` / ${result.total} au total` : ''}, ${releases.length} titres distincts.`);
+    if (!hasMore) break;
+    offset = nextOffset;
   }
+  // Une page de 100 résultats ne nécessite pas plus de 100 correspondances TMDB.
   const candidates = releases.slice(0, MAX_TMDB_LOOKUPS);
   const mapped = await mapPool(candidates, 3, release => resolveTmdb(kind, release));
   const byId = new Map();
@@ -272,12 +295,13 @@ async function buildKind(kind) {
     else {
       previous.availability.fr ||= item.availability.fr;
       previous.availability.en ||= item.availability.en;
+      previous.availability.other ||= item.availability.other;
       previous.availability.seeders = Math.max(previous.availability.seeders, item.availability.seeders);
       previous.availability.seasonPack ||= item.availability.seasonPack;
     }
   }
   const items = [...byId.values()].sort((a, b) => String(b.release_date || b.first_air_date || '').localeCompare(String(a.release_date || a.first_air_date || '')) || b.popularity - a.popularity);
-  return { items, pagesRead, rateLimited };
+  return { items, pagesRead, rateLimited, nextOffset, lastOffsetRead, releasesRead: releases.length };
 }
 
 async function readPreviousCatalog() {
@@ -291,6 +315,16 @@ async function readPreviousCatalog() {
     };
   } catch {
     return { schema: 1, movies: [], shows: [] };
+  }
+}
+
+async function readIndexerState() {
+  try {
+    const raw = JSON.parse(await fs.readFile(INDEXER_STATE_FILE, 'utf8'));
+    const offset = value => Number.isInteger(Number(value)) && Number(value) >= 0 ? Number(value) : 0;
+    return { schema: 1, moviesNextOffset: offset(raw.moviesNextOffset), showsNextOffset: offset(raw.showsNextOffset), updatedAt: raw.updatedAt || null };
+  } catch {
+    return { schema: 1, moviesNextOffset: INITIAL_OFFSET, showsNextOffset: INITIAL_OFFSET, updatedAt: null };
   }
 }
 
@@ -314,18 +348,26 @@ function mergeById(previous, current) {
 
 await fs.mkdir(OUT, { recursive: true });
 const previous = await readPreviousCatalog();
-console.log(`Construction du catalogue commun C411 (1 à ${PAGES_PER_KIND} page(s) par catégorie, intervalle ${C411_MIN_INTERVAL_MS / 1_000} s)…`);
-const movieResult = await buildKind('movies');
-let showResult = { items: [], pagesRead: 0, rateLimited: false };
+const indexerState = await readIndexerState();
+console.log(`Construction du catalogue commun C411 (${PAGES_PER_KIND} page(s)/catégorie/cycle, curseurs films=${indexerState.moviesNextOffset}, séries=${indexerState.showsNextOffset}, intervalle ${C411_MIN_INTERVAL_MS / 1_000} s)…`);
+const movieResult = await buildKind('movies', indexerState.moviesNextOffset);
+if (movieResult.pagesRead > 0) indexerState.moviesNextOffset = movieResult.nextOffset;
+let showResult = { items: [], pagesRead: 0, rateLimited: false, nextOffset: indexerState.showsNextOffset, releasesRead: 0 };
 if (movieResult.rateLimited) {
-  console.warn('[catalog] C411 a limité la catégorie films ; la catégorie séries est reportée au prochain cycle pour respecter le quota.');
+  console.warn('[catalog] C411 a limité la catégorie films ; les séries sont reportées au prochain cycle.');
 } else {
-  showResult = await buildKind('shows');
+  showResult = await buildKind('shows', indexerState.showsNextOffset);
+  if (showResult.pagesRead > 0) indexerState.showsNextOffset = showResult.nextOffset;
 }
 
 const movies = mergeById(previous.movies, movieResult.items);
 const shows = mergeById(previous.shows, showResult.items);
 const pagesRead = movieResult.pagesRead + showResult.pagesRead;
+indexerState.updatedAt = new Date().toISOString();
+indexerState.lastMovieOffsetRead = movieResult.pagesRead ? movieResult.lastOffsetRead : null;
+indexerState.lastShowOffsetRead = showResult.pagesRead ? showResult.lastOffsetRead : null;
+await fs.writeFile(INDEXER_STATE_FILE, `${JSON.stringify(indexerState, null, 2)}\n`, 'utf8');
+console.log(`[catalog] Pages lues: ${pagesRead}; publications distinctes lues: films=${movieResult.releasesRead}, séries=${showResult.releasesRead}; curseurs suivants: films=${indexerState.moviesNextOffset}, séries=${indexerState.showsNextOffset}.`);
 if (pagesRead === 0) {
   console.log('::notice::Aucune page C411 récupérée pendant ce cycle. Le catalogue existant est conservé sans modification.');
   console.log('Réessayez au prochain cycle planifié ; aucune donnée existante n’a été supprimée.');
@@ -333,12 +375,16 @@ if (pagesRead === 0) {
   const nextContent = JSON.stringify({ schema: 1, movies, shows });
   const previousContent = JSON.stringify({ schema: 1, movies: previous.movies, shows: previous.shows });
   if (nextContent === previousContent) {
-    console.log('Catalogue inchangé après fusion ; aucun nouveau téléchargement ne sera déclenché côté application.');
+    console.log('Catalogue inchangé après fusion ; le curseur a été avancé, aucun téléchargement côté application ne sera déclenché.');
   } else {
     const generatedAt = new Date().toISOString();
     const version = `${Date.now()}`;
     const catalog = { schema: 1, generatedAt, movies, shows };
-    const manifest = { schema: 1, version, generatedAt, catalog: 'availability.json', movieCount: movies.length, showCount: shows.length };
+    const manifest = {
+      schema: 1, version, generatedAt, catalog: 'availability.json',
+      movieCount: movies.length, showCount: shows.length,
+      indexing: { pagesPerKindPerCycle: PAGES_PER_KIND, pageSize: PAGE_SIZE, moviesNextOffset: indexerState.moviesNextOffset, showsNextOffset: indexerState.showsNextOffset },
+    };
     await fs.writeFile(path.join(OUT, 'availability.json'), `${JSON.stringify(catalog)}\n`, 'utf8');
     await fs.writeFile(path.join(OUT, 'manifest.json'), `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
     console.log(`Catalogue mis à jour : ${movies.length} films, ${shows.length} séries (${version}).`);
