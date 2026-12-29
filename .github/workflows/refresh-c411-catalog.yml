@@ -30,15 +30,21 @@ jobs:
         env:
           C411_API_KEY: ${{ secrets.C411_API_KEY }}
           TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
-          C411_INDEX_PAGES: '3'
-          TMDB_INDEX_LIMIT: '180'
+          # Première passe volontairement légère : 1 page films + 1 page séries.
+          # Le workflow revient toutes les 6 h ; les anciens titres restent fusionnés.
+          C411_INDEX_PAGES: '1'
+          C411_MIN_INTERVAL_MS: '30000'
+          C411_MAX_429_RETRIES: '2'
+          C411_RETRY_BASE_MS: '120000'
+          C411_MAX_RETRY_WAIT_MS: '300000'
+          TMDB_INDEX_LIMIT: '100'
       - name: Publish catalog snapshot
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add catalog/availability.json catalog/manifest.json
           if git diff --cached --quiet; then
-            echo "Catalogue inchangé."
+            echo "Catalogue inchangé ou C411 temporairement limité ; aucune publication nécessaire."
           else
             git commit -m "chore(catalog): refresh shared C411 availability"
             git push origin HEAD:main
