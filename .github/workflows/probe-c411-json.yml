@@ -78,7 +78,7 @@ jobs:
           await pause(4300);
           await request("movies", "torrents", {
             page: 1,
-            perPage: 10,
+            perPage: 100,
             viewMode: "flat",
             category: 1,
             subcat: 6,
@@ -88,7 +88,7 @@ jobs:
           await pause(4300);
           await request("shows", "torrents", {
             page: 1,
-            perPage: 10,
+            perPage: 100,
             viewMode: "flat",
             category: 1,
             subcat: 7,
