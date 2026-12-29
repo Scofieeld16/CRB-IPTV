@@ -50,7 +50,7 @@ async function fetchC411Page(kind, page, year = null, attempt = 0) {
     category: 1,
     subcat: kind === 'movies' ? 6 : 7,
     sortBy: 'createdAt',
-    sortOrder: 'desc',
+    sortOrder: 'asc',
   };
   if (year !== null) params.year = year;
   for (const [key, value] of Object.entries(params)) url.searchParams.set(key, String(value));
@@ -242,11 +242,11 @@ async function buildKind(kind) {
 
     for (let page = 1; page <= yearPages; page++) {
       const result = page === 1 ? firstPage : await fetchC411Page(kind, page, year);
-      if (result.meta.total !== yearTotal || result.meta.totalPages !== yearPages || result.meta.perPage !== PAGE_SIZE) {
-        throw new Error('Le total C411 a changé pendant la collecte de ' + kind + ', année ' + year + '. Relancez l’indexation.');
+      if (result.meta.total < yearTotal || result.meta.totalPages < yearPages || result.meta.perPage !== PAGE_SIZE) {
+        throw new Error('Le total C411 a diminué ou la pagination est devenue incohérente pendant la collecte de ' + kind + ', année ' + year + '. Relancez l’indexation.');
       }
 
-      const rows = result.rows;
+      const rows = result.rows.slice(0, Math.max(0, yearTotal - yearRowsCollected));
       const entryIds = rows.map(row => String(row?.id ?? '').trim());
       if (entryIds.some(id => !id)) {
         throw new Error('Entrée C411 sans ID de ligne stable dans ' + kind + ', année ' + year + ', page ' + page + '.');
@@ -330,7 +330,7 @@ async function buildKind(kind) {
   }
 
   const globalAfter = await fetchC411Page(kind, 1, null);
-  if (yearlyTotal !== expectedGlobalTotal || globalAfter.meta.total !== expectedGlobalTotal || seenC411EntryIds.size !== expectedGlobalTotal) {
+  if (yearlyTotal < expectedGlobalTotal || globalAfter.meta.total < expectedGlobalTotal || globalAfter.meta.total < yearlyTotal || seenC411EntryIds.size !== yearlyTotal) {
     throw new Error('Couverture C411 non démontrée pour ' + kind + ' : somme annuelle=' + yearlyTotal + ', total global initial=' + expectedGlobalTotal + ', total global final=' + globalAfter.meta.total + ', IDs de lignes distincts=' + seenC411EntryIds.size + '. Catalogue existant préservé.');
   }
 
