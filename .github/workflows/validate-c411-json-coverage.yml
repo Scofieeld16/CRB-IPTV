@@ -1,0 +1,52 @@
+name: Validate CRB C411 JSON coverage (no publish)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: crb-c411-json-validation
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Check indexer syntax
+        run: node --check scripts/build-c411-shared-catalog.mjs
+
+      - name: Build and verify full C411 coverage (TMDB limited to one lookup per kind)
+        run: node scripts/build-c411-shared-catalog.mjs
+        env:
+          C411_API_KEY: ${{ secrets.C411_API_KEY }}
+          TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
+          TMDB_INDEX_LIMIT: '1'
+
+      - name: Validate generated snapshot in runner only
+        run: |
+          node --input-type=module <<'NODE'
+          import fs from 'node:fs';
+          const catalog = JSON.parse(fs.readFileSync('catalog/availability.json', 'utf8'));
+          const manifest = JSON.parse(fs.readFileSync('catalog/manifest.json', 'utf8'));
+          if (!Array.isArray(catalog.movies) || !Array.isArray(catalog.shows)) {
+            throw new Error('availability.json: movies/shows arrays are missing.');
+          }
+          if (manifest.movieCount !== catalog.movies.length || manifest.showCount !== catalog.shows.length) {
+            throw new Error('manifest counts do not match availability.json.');
+          }
+          console.log(`Validation OK: ${catalog.movies.length} films, ${catalog.shows.length} series in the runner workspace.`);
+          console.log('No artifact upload and no git push are configured in this workflow.');
+          NODE
