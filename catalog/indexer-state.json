@@ -1,9 +1,11 @@
 {
-    "moviesTotal":  0,
-    "source":  "c411-native-json",
-    "showsTotal":  0,
-    "schema":  2,
-    "showsNextPage":  1,
-    "moviesNextPage":  1,
-    "updatedAt":  null
+  "schema": 2,
+  "source": "c411-native-json",
+  "moviesNextPage": 101,
+  "showsNextPage": 101,
+  "moviesTotal": 79892,
+  "showsTotal": 44801,
+  "updatedAt": "2026-12-29T14:24:24.625Z",
+  "lastMoviePageRead": 100,
+  "lastShowPageRead": 100
 }

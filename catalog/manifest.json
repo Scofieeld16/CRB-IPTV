@@ -1,14 +1,17 @@
 {
   "schema": 1,
-  "version": "1798552224867",
-  "generatedAt": "2026-12-29T13:50:24.867Z",
+  "version": "1798554264632",
+  "generatedAt": "2026-12-29T14:24:24.632Z",
   "catalog": "availability.json",
-  "movieCount": 501,
-  "showCount": 76,
+  "movieCount": 929,
+  "showCount": 353,
   "indexing": {
-    "pagesPerKindPerCycle": 50,
-    "pageSize": 100,
-    "moviesNextOffset": 0,
-    "showsNextOffset": 0
+    "source": "c411-native-json",
+    "pageSize": 10,
+    "pagesPerKindPerCycle": 100,
+    "moviesTotal": 79892,
+    "showsTotal": 44801,
+    "moviesNextPage": 101,
+    "showsNextPage": 101
   }
 }
