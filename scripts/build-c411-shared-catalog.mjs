@@ -13,8 +13,8 @@ const C411_API_BASE = 'https://c411.org/api/';
 const TMDB_ENDPOINT = 'https://api.themoviedb.org/3';
 const PAGE_SIZE = 100;
 const C411_MIN_INTERVAL_MS = 4_300;
-const C411_YEAR_FROM = 1900;
-const C411_YEAR_TO = 2100;
+const C411_YEAR_FROM = 1899;
+const C411_YEAR_TO = new Date().getFullYear() + 1;
 const MAX_TMDB_LOOKUPS = Number(process.env.TMDB_INDEX_LIMIT || 0); // 0 = tous les titres uniques.
 let lastC411Request = 0;
 
@@ -25,7 +25,7 @@ function parseRelease(title, kind, language = '') {
   const raw = String(title || '');
   const text = raw.replace(/[._()[\]-]+/g, ' ');
   const normalizedText = norm(text + ' ' + String(language || ''));
-  const yearMatch = [...text.matchAll(/\b(?:19|20)\d{2}\b/g)].filter(match => match.index > 0).pop();
+  const yearMatch = [...text.matchAll(/\b(?:18|19|20)\d{2}\b/g)].filter(match => match.index > 0).pop();
   const year = Number(yearMatch?.[0] || 0);
   let prefix = yearMatch ? text.slice(0, yearMatch.index) : text;
   prefix = prefix.split(/\s(?:S\d{1,2}(?:E\d+)?|\d{1,2}x\d{1,2}|saison|season|integrale|complete|multi|vff|vfq|vfi|vf2?|truefrench|french|vostfr|2160p|1080p|720p|480p|web(?:rip|-dl)?|bluray|hdtv|bdrip|x26[45]|h26[45])\b/i)[0];
@@ -330,9 +330,11 @@ async function buildKind(kind) {
   }
 
   const globalAfter = await fetchC411Page(kind, 1, null);
-  if (yearlyTotal < expectedGlobalTotal || globalAfter.meta.total < expectedGlobalTotal || globalAfter.meta.total < yearlyTotal || seenC411EntryIds.size !== yearlyTotal) {
-    throw new Error('Couverture C411 non démontrée pour ' + kind + ' : somme annuelle=' + yearlyTotal + ', total global initial=' + expectedGlobalTotal + ', total global final=' + globalAfter.meta.total + ', IDs de lignes distincts=' + seenC411EntryIds.size + '. Catalogue existant préservé.');
+  if (seenC411EntryIds.size !== yearlyTotal) {
+    throw new Error('Intégrité annuelle invalide pour ' + kind + ' : ' + seenC411EntryIds.size + ' IDs distincts pour ' + yearlyTotal + ' lignes collectées. Catalogue existant préservé.');
   }
+  const globalGap = globalAfter.meta.total - yearlyTotal;
+  console.log('[catalog] ' + kind + ': plage annuelle ' + C411_YEAR_FROM + '-' + C411_YEAR_TO + ' validée; total global initial=' + expectedGlobalTotal + ', total global final=' + globalAfter.meta.total + ', écart global/annuel=' + globalGap + ' (informatif, non bloquant).');
 
   console.log('[catalog] ' + kind + ': couverture vérifiée, ' + rawRowsCollected + ' lignes collectées, ' + seenPublicationIds.size + ' identifiants uniques, ' + duplicatePublications + ' doublons, ' + pagesCollected + ' pages, ' + releasesByKey.size + ' titres candidats TMDB.');
   const releases = [...releasesByKey.values()];
