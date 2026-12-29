@@ -67,6 +67,26 @@ jobs:
             } else if (rows[0]) {
               const first = rows[0];
               console.log(`[${label}] fields=${Object.keys(first).join(",")}; hasInfoHash=${Boolean(first.infoHash)}; seedersType=${typeof first.seeders}; category=${first.category?.id ?? "?"}; subcategory=${first.subcategory?.id ?? "?"}`);
+              const describe = value => {
+                if (value === null || value === undefined) return String(value);
+                if (Array.isArray(value)) return `array(${value.length})`;
+                if (typeof value === "object") return `object{${Object.keys(value).join(",")}}`;
+                return `${typeof value}:${String(value).slice(0, 50)}`;
+              };
+              for (const field of ["language", "quality", "seasonEpisode", "media"]) {
+                console.log(`[${label}] ${field}Shape=${describe(first[field])}`);
+              }
+              const externalIdFields = [];
+              const scan = (value, prefix = "", depth = 0) => {
+                if (!value || typeof value !== "object" || depth > 3) return;
+                for (const [key, nested] of Object.entries(value)) {
+                  const fieldPath = prefix ? `${prefix}.${key}` : key;
+                  if (/tmdb|imdb/i.test(key)) externalIdFields.push(`${fieldPath}:${typeof nested}`);
+                  if (nested && typeof nested === "object") scan(nested, fieldPath, depth + 1);
+                }
+              };
+              scan(first);
+              console.log(`[${label}] externalIdFields=${externalIdFields.join(",") || "none"}`);
             }
 
             return payload;
