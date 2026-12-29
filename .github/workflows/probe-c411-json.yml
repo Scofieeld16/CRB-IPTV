@@ -1,0 +1,98 @@
+name: Probe C411 native JSON API
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Probe authenticated C411 JSON endpoints
+        env:
+          C411_API_KEY: ${{ secrets.C411_API_KEY }}
+        run: |
+          node --input-type=module <<'NODE'
+          const key = process.env.C411_API_KEY?.trim();
+          if (!key) throw new Error("GitHub secret C411_API_KEY is absent.");
+
+          const API_BASE = "https://c411.org/api/";
+          const headers = {
+            Accept: "application/json",
+            Authorization: `Bearer ${key}`,
+          };
+          const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+          async function request(label, path, params = {}) {
+            const url = new URL(path, API_BASE);
+            for (const [name, value] of Object.entries(params)) {
+              url.searchParams.set(name, String(value));
+            }
+
+            const response = await fetch(url, {
+              headers,
+              signal: AbortSignal.timeout(30000),
+            });
+            console.log(`[${label}] HTTP ${response.status}; content-type=${response.headers.get("content-type") || "?"}`);
+
+            if (!response.ok) {
+              throw new Error(`[${label}] C411 returned HTTP ${response.status}; body omitted.`);
+            }
+
+            const payload = await response.json();
+            const rows = Array.isArray(payload.data) ? payload.data : [];
+            const meta = payload.meta || {};
+            console.log(`[${label}] topKeys=${Object.keys(payload).join(",")}; rows=${rows.length}; meta=${JSON.stringify({
+              total: meta.total,
+              totalTorrents: meta.totalTorrents,
+              page: meta.page,
+              perPage: meta.perPage,
+              totalPages: meta.totalPages,
+            })}`);
+
+            if (label === "categories") {
+              for (const root of rows) {
+                const children = Array.isArray(root.subcategories)
+                  ? root.subcategories.map(child => `${child.id}:${child.name}`).join(" | ")
+                  : "(no subcategories field)";
+                console.log(`[categories] root=${root.id}:${root.name}; children=${children}`);
+              }
+            } else if (label === "filter-options") {
+              for (const group of rows) {
+                console.log(`[filter-options] group=${group.id}:${group.slug || group.name}; values=${Array.isArray(group.values) ? group.values.length : 0}`);
+              }
+            } else if (rows[0]) {
+              const first = rows[0];
+              console.log(`[${label}] fields=${Object.keys(first).join(",")}; hasInfoHash=${Boolean(first.infoHash)}; seedersType=${typeof first.seeders}; category=${first.category?.id ?? "?"}; subcategory=${first.subcategory?.id ?? "?"}`);
+            }
+
+            return payload;
+          }
+
+          await request("categories", "categories");
+          await pause(4300);
+          await request("filter-options", "categories/1/filter-options");
+          await pause(4300);
+          await request("movies", "torrents", {
+            page: 1,
+            perPage: 10,
+            viewMode: "flat",
+            category: 1,
+            subcat: 6,
+            sortBy: "createdAt",
+            sortOrder: "desc",
+          });
+          await pause(4300);
+          await request("shows", "torrents", {
+            page: 1,
+            perPage: 10,
+            viewMode: "flat",
+            category: 1,
+            subcat: 7,
+            sortBy: "createdAt",
+            sortOrder: "desc",
+          });
+          NODE
