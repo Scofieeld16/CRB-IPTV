@@ -9,24 +9,24 @@ if (!C411_API_KEY || !TMDB_API_KEY) {
 
 const ROOT = process.cwd();
 const OUT = path.join(ROOT, 'catalog');
-const C411_ENDPOINT = 'https://c411.org/api/torznab';
+const C411_ENDPOINT = 'https://c411.org/api/torrents';
 const TMDB_ENDPOINT = 'https://api.themoviedb.org/3';
-const PAGE_SIZE = 100;
+// C411's native listing currently clamps perPage to 10; use the returned meta.totalPages.
+const PAGE_SIZE = 10;
 const envInt = (name, fallback, min = 0, max = 1_000_000) => {
   const value = Number.parseInt(process.env[name] || '', 10);
   return Number.isFinite(value) ? Math.min(max, Math.max(min, value)) : fallback;
 };
 
-// C411 autorise environ 15 requêtes/minute ; 4,5 s entre appels reste sous cette limite.
-// Jusqu’à 50 pages sont traitées par catégorie et par cycle ; le curseur reprend si nécessaire.
-const PAGES_PER_KIND = envInt('C411_INDEX_PAGES', 50, 1, 50);
+// C411's native listing API is paginated in pages of 10. Keep the same conservative
+// request spacing as the Torznab integration and resume pages on later hourly runs.
+const PAGES_PER_KIND = envInt('C411_PAGES_PER_KIND', 100, 1, 300);
 const C411_MIN_INTERVAL_MS = envInt('C411_MIN_INTERVAL_MS', 4_500, 4_100, 300_000);
 const C411_MAX_429_RETRIES = envInt('C411_MAX_429_RETRIES', 2, 0, 4);
 const C411_RETRY_BASE_MS = envInt('C411_RETRY_BASE_MS', 120_000, 10_000, 600_000);
 const C411_MAX_RETRY_WAIT_MS = envInt('C411_MAX_RETRY_WAIT_MS', 300_000, 10_000, 900_000);
 const MAX_TMDB_LOOKUPS = envInt('TMDB_INDEX_LIMIT', 2500, 1, 2500);
-// L'ancien index a déjà traité la première page (offset 0) : démarrer à 100 évite de la relire.
-const INITIAL_OFFSET = envInt('C411_INITIAL_OFFSET', PAGE_SIZE, 0, 1_000_000);
+const INITIAL_PAGE = envInt('C411_INITIAL_PAGE', 1, 1, 1000);
 const MAX_CATALOG_ITEMS = 5_000;
 const INDEXER_STATE_FILE = path.join(OUT, 'indexer-state.json');
 let lastC411Request = 0;
@@ -66,46 +66,29 @@ function retryAfterMs(response, attempt) {
   return C411_RETRY_BASE_MS * (2 ** attempt);
 }
 
-function attr(tag, name) {
-  const re = new RegExp(`\\b${name}\\s*=\\s*(["'])(.*?)\\1`, 'i');
-  return decodeXml(tag.match(re)?.[2] || '');
-}
-
-function parseTorznab(xml) {
-  const rows = [];
-  for (const block of xml.match(/<item\b[\s\S]*?<\/item>/gi) || []) {
-    const title = decodeXml(block.match(/<title(?:\s[^>]*)?>([\s\S]*?)<\/title>/i)?.[1]?.replace(/<!\[CDATA\[|\]\]>/g, '').trim());
-    if (!title) continue;
-    const attributes = {};
-    for (const tag of block.match(/<(?:[\w.-]+:)?attr\b[^>]*>/gi) || []) {
-      const name = attr(tag, 'name').toLowerCase();
-      const value = attr(tag, 'value');
-      if (name && value) attributes[name] = value;
-    }
-    rows.push({
-      title,
-      tmdbId: Number(attributes.tmdbid || attributes.tmdb_id || 0) || 0,
-      seeders: Number(attributes.seeders || 0) || 0,
-      peers: Number(attributes.peers || 0) || 0,
-    });
+function parseNativeListing(payload) {
+  if (!payload || typeof payload !== 'object' || !Array.isArray(payload.data)) {
+    throw new Error('Réponse C411 native inattendue : tableau data absent.');
   }
-  // Torznab expose généralement le total sous <newznab:response total="..." />.
-  // Certaines passerelles renvoient aussi OpenSearch totalResults. On accepte les deux.
-  const responseTag = xml.match(/<(?:[\w.-]+:)?response\b[^>]*>/i)?.[0] || '';
-  const responseTotal = Number(attr(responseTag, 'total'));
-  const totalNode = Number(xml.match(/<(?:[\w.-]+:)?totalResults[^>]*>(\d+)<\//i)?.[1] || 0);
-  const total = Number.isFinite(responseTotal) && responseTotal > 0 ? responseTotal : totalNode;
-  return { rows, total: Number.isFinite(total) ? total : 0 };
+  const meta = payload.meta && typeof payload.meta === 'object' ? payload.meta : {};
+  const rows = payload.data.filter(row => row && typeof row === 'object' && String(row.name || '').trim());
+  return {
+    rows,
+    total: Number(meta.total ?? meta.totalTorrents ?? 0) || 0,
+    page: Number(meta.page ?? 0) || 0,
+    perPage: Number(meta.perPage ?? PAGE_SIZE) || PAGE_SIZE,
+    totalPages: Number(meta.totalPages ?? 0) || 0,
+  };
 }
 
-function parseRelease(title, kind) {
-  const text = title.replace(/[._()[\]-]+/g, ' ');
+function parseRelease(title, kind, sourceLanguages = '') {
+  const text = String(title || '').replace(/[._()[\]-]+/g, ' ');
   const yearMatch = [...text.matchAll(/\b(?:19|20)\d{2}\b/g)].filter(m => m.index > 0).pop();
   const year = Number(yearMatch?.[0] || 0);
   let prefix = yearMatch ? text.slice(0, yearMatch.index) : text;
   prefix = prefix.split(/\s(?:S\d{1,2}(?:E\d+)?|\d{1,2}x\d{1,2}|saison|season|int[eé]grale|integrale|complete|multi|vff|vfq|vfi|vf2?|truefrench|french|vostfr|2160p|1080p|720p|480p|web(?:rip|-dl)?|bluray|hdtv|bdrip|x26[45]|h26[45])\b/i)[0];
   const name = prefix.trim();
-  const lower = text.toLowerCase();
+  const lower = `${text} ${Array.isArray(sourceLanguages) ? sourceLanguages.join(' ') : sourceLanguages}`.toLowerCase();
   const french = /\b(vf|vff|vfq|vfi|vf2|french|truefrench|multi|vostfr|vostf|subfrench)\b/.test(lower);
   const english = /\b(eng|english)\b/.test(lower);
   const other = /\b(german|italian|spanish|castellano|hindi|russian|korean|japanese)\b/.test(lower);
@@ -113,7 +96,7 @@ function parseRelease(title, kind) {
   return { name, normalized: norm(name), year, french, english, other, isSeasonPack };
 }
 
-async function fetchC411(kind, offset) {
+async function fetchC411(kind, page) {
   for (let attempt = 0; ; attempt++) {
     const wait = C411_MIN_INTERVAL_MS - (Date.now() - lastC411Request);
     if (wait > 0) {
@@ -121,31 +104,40 @@ async function fetchC411(kind, offset) {
       await sleep(wait);
     }
     const url = new URL(C411_ENDPOINT);
-    url.searchParams.set('apikey', C411_API_KEY);
-    url.searchParams.set('t', kind === 'movies' ? 'movie' : 'tvsearch');
-    url.searchParams.set('cat', kind === 'movies' ? '2000' : '5000');
-    url.searchParams.set('limit', String(PAGE_SIZE));
-    url.searchParams.set('offset', String(offset));
+    url.searchParams.set('page', String(page));
+    url.searchParams.set('perPage', String(PAGE_SIZE));
+    url.searchParams.set('viewMode', 'flat');
+    url.searchParams.set('category', '1');
+    // Native C411 category 1 = Films & Vidéos; child 6 = Film, child 7 = Série TV.
+    url.searchParams.set('subcat', kind === 'movies' ? '6' : '7');
+    url.searchParams.set('sortBy', 'createdAt');
+    url.searchParams.set('sortOrder', 'desc');
     lastC411Request = Date.now();
     const response = await fetch(url, {
-      headers: { Accept: 'application/xml, text/xml;q=0.9' },
+      headers: {
+        Accept: 'application/json',
+        Authorization: `Bearer ${C411_API_KEY}`,
+      },
       signal: AbortSignal.timeout(35_000),
     });
-    if (response.status === 401 || response.status === 403) throw new Error('C411 refuse la clé API (401/403).');
+    if (response.status === 401 || response.status === 403) {
+      throw new Error('C411 refuse la clé API native (401/403). Vérifiez que C411_API_KEY autorise l’accès API Bearer.');
+    }
     if (response.status === 429) {
       const delay = retryAfterMs(response, attempt);
-      const message = `C411 HTTP 429 (${kind}, offset ${offset}).`;
+      const message = `C411 HTTP 429 (${kind}, page ${page}).`;
       if (attempt >= C411_MAX_429_RETRIES || delay > C411_MAX_RETRY_WAIT_MS) {
-        throw new C411RateLimitError(`${message} Retry-After=${Math.ceil(delay / 1_000)} s ; ce cycle est mis en pause pour ne pas aggraver la limitation.`, delay);
+        throw new C411RateLimitError(`${message} Retry-After=${Math.ceil(delay / 1_000)} s ; page conservée pour le prochain cycle.`, delay);
       }
       console.warn(`[C411] ${message} nouvelle tentative dans ${Math.ceil(delay / 1_000)} s (${attempt + 1}/${C411_MAX_429_RETRIES}).`);
       await sleep(delay);
       continue;
     }
-    if (!response.ok) throw new Error(`C411 HTTP ${response.status}.`);
-    const xml = await response.text();
-    if (!xml.trim().startsWith('<')) throw new Error('Réponse C411 non XML.');
-    return parseTorznab(xml);
+    if (!response.ok) throw new Error(`C411 API native HTTP ${response.status}.`);
+    let payload;
+    try { payload = await response.json(); }
+    catch { throw new Error('Réponse C411 native non JSON.'); }
+    return parseNativeListing(payload);
   }
 }
 
@@ -179,7 +171,7 @@ function chooseResult(results, parsed) {
 }
 
 async function resolveTmdb(kind, release) {
-  const parsed = parseRelease(release.title, kind);
+  const parsed = parseRelease(release.title, kind, release.sourceLanguages || '');
   if (!parsed.normalized || parsed.normalized.length < 2) return null;
   const media = kind === 'movies' ? 'movie' : 'tv';
   let result;
@@ -239,54 +231,81 @@ async function mapPool(items, limit, fn) {
   return output;
 }
 
-async function buildKind(kind, startOffset = 0) {
+async function buildKind(kind, startPage = 1) {
   const releases = [];
   const seen = new Set();
   let pagesRead = 0;
   let rateLimited = false;
-  let nextOffset = startOffset;
-  let lastOffsetRead = null;
-  let offset = startOffset;
-  for (let page = 0; page < PAGES_PER_KIND; page++) {
+  let nextPage = startPage;
+  let lastPageRead = null;
+  let sourceTotal = 0;
+  let sourceTotalPages = 0;
+  let page = startPage;
+
+  for (let index = 0; index < PAGES_PER_KIND; index++) {
     let result;
     try {
-      result = await fetchC411(kind, offset);
+      result = await fetchC411(kind, page);
       pagesRead++;
     } catch (error) {
       if (error instanceof C411RateLimitError) {
         rateLimited = true;
+        nextPage = page; // retry the page that was not successfully fetched
         console.warn(`[catalog] ${error.message}`);
         break;
       }
       throw error;
     }
+
     const rows = result.rows;
-    lastOffsetRead = offset;
-    // Avancer du nombre réellement reçu, pas de la taille demandée : certains indexeurs
-    // plafonnent la réponse à 25/50 éléments même quand limit=100. Si le total est connu,
-    // il détermine la fin ; sinon, une page vide termine le parcours proprement.
-    const hasMore = rows.length > 0 && (result.total > 0 ? offset + rows.length < result.total : true);
-    nextOffset = hasMore ? offset + rows.length : 0;
+    lastPageRead = page;
+    sourceTotal = result.total || sourceTotal;
+    sourceTotalPages = result.totalPages || sourceTotalPages;
+
     for (const row of rows) {
-      const parsed = parseRelease(row.title, kind);
+      const title = String(row.name || row.title || '').trim();
+      if (!title) continue;
+      const sourceLanguages = [
+        ...(Array.isArray(row.tech?.languages) ? row.tech.languages : []),
+        row.language || '',
+      ].filter(Boolean).join(' ');
+      const parsed = parseRelease(title, kind, sourceLanguages);
       if (!parsed.normalized) continue;
       const key = `${parsed.normalized}|${kind === 'movies' ? parsed.year : ''}`;
       const current = seen.has(key) ? releases.find(r => r.key === key) : null;
+      const seeders = Number(row.seeders || 0) || 0;
       if (current) {
-        current.seeders = Math.max(current.seeders, row.seeders);
+        current.seeders = Math.max(current.seeders, seeders);
         current.french ||= parsed.french;
         current.english ||= parsed.english;
+        current.other ||= parsed.other;
+        current.sourceLanguages = `${current.sourceLanguages || ''} ${sourceLanguages}`.trim();
       } else {
         seen.add(key);
-        releases.push({ ...row, key, seeders: row.seeders, french: parsed.french, english: parsed.english });
+        releases.push({
+          title,
+          tmdbId: Number(row.tmdbId || row.tmdb_id || row.externalIds?.tmdbId || 0) || 0,
+          seeders,
+          peers: Number(row.leechers || row.peers || 0) || 0,
+          sourceLanguages,
+          key,
+          french: parsed.french,
+          english: parsed.english,
+          other: parsed.other,
+        });
       }
     }
-    console.log(`[C411] ${kind}: offset ${offset}, page ${page + 1}/${PAGES_PER_KIND}, ${rows.length} publications${result.total ? ` / ${result.total} au total` : ''}, ${releases.length} titres distincts.`);
+
+    const effectiveTotalPages = sourceTotalPages || 0;
+    const hasMore = rows.length > 0 && (effectiveTotalPages > 0 ? page < effectiveTotalPages : rows.length >= PAGE_SIZE);
+    nextPage = hasMore ? page + 1 : 1;
+    console.log(`[C411] ${kind}: page ${page}${effectiveTotalPages ? `/${effectiveTotalPages}` : ''}, ${rows.length} torrents${sourceTotal ? ` / ${sourceTotal} au total` : ''}, ${releases.length} titres distincts.`);
     if (!hasMore) break;
-    offset = nextOffset;
+    page = nextPage;
   }
-  // Une page de 100 résultats ne nécessite pas plus de 100 correspondances TMDB.
+
   const candidates = releases.slice(0, MAX_TMDB_LOOKUPS);
+  console.log(`[TMDB] ${kind}: résolution de ${candidates.length}/${releases.length} titres distincts.`);
   const mapped = await mapPool(candidates, 3, release => resolveTmdb(kind, release));
   const byId = new Map();
   for (const item of mapped.filter(Boolean)) {
@@ -302,7 +321,7 @@ async function buildKind(kind, startOffset = 0) {
     }
   }
   const items = [...byId.values()].sort((a, b) => String(b.release_date || b.first_air_date || '').localeCompare(String(a.release_date || a.first_air_date || '')) || b.popularity - a.popularity);
-  return { items, pagesRead, rateLimited, nextOffset, lastOffsetRead, releasesRead: releases.length };
+  return { items, pagesRead, rateLimited, nextPage, lastPageRead, releasesRead: releases.length, sourceTotal, sourceTotalPages };
 }
 
 async function readPreviousCatalog() {
@@ -322,10 +341,18 @@ async function readPreviousCatalog() {
 async function readIndexerState() {
   try {
     const raw = JSON.parse(await fs.readFile(INDEXER_STATE_FILE, 'utf8'));
-    const offset = value => Number.isInteger(Number(value)) && Number(value) >= 0 ? Number(value) : 0;
-    return { schema: 1, moviesNextOffset: offset(raw.moviesNextOffset), showsNextOffset: offset(raw.showsNextOffset), updatedAt: raw.updatedAt || null };
+    const page = value => Number.isInteger(Number(value)) && Number(value) >= 1 ? Math.min(1000, Number(value)) : INITIAL_PAGE;
+    return {
+      schema: 2,
+      source: 'c411-native-json',
+      moviesNextPage: page(raw.moviesNextPage),
+      showsNextPage: page(raw.showsNextPage),
+      moviesTotal: Number(raw.moviesTotal || 0),
+      showsTotal: Number(raw.showsTotal || 0),
+      updatedAt: raw.updatedAt || null,
+    };
   } catch {
-    return { schema: 1, moviesNextOffset: INITIAL_OFFSET, showsNextOffset: INITIAL_OFFSET, updatedAt: null };
+    return { schema: 2, source: 'c411-native-json', moviesNextPage: INITIAL_PAGE, showsNextPage: INITIAL_PAGE, moviesTotal: 0, showsTotal: 0, updatedAt: null };
   }
 }
 
@@ -350,41 +377,61 @@ function mergeById(previous, current) {
 await fs.mkdir(OUT, { recursive: true });
 const previous = await readPreviousCatalog();
 const indexerState = await readIndexerState();
-console.log(`Construction du catalogue commun C411 (${PAGES_PER_KIND} page(s)/catégorie/cycle, plafond ${PAGES_PER_KIND * PAGE_SIZE} publications/catégorie, arrêt au total C411 ou page vide, curseurs films=${indexerState.moviesNextOffset}, séries=${indexerState.showsNextOffset}, intervalle ${C411_MIN_INTERVAL_MS / 1_000} s)…`);
-const movieResult = await buildKind('movies', indexerState.moviesNextOffset);
-if (movieResult.pagesRead > 0) indexerState.moviesNextOffset = movieResult.nextOffset;
-let showResult = { items: [], pagesRead: 0, rateLimited: false, nextOffset: indexerState.showsNextOffset, releasesRead: 0 };
+console.log(`Construction du catalogue C411 via API JSON native (films subcat=6, séries subcat=7 ; ${PAGES_PER_KIND} pages/catégorie/cycle, ${PAGE_SIZE} torrents/page, curseurs films=${indexerState.moviesNextPage}, séries=${indexerState.showsNextPage}, intervalle ${C411_MIN_INTERVAL_MS / 1_000} s)…`);
+
+const movieResult = await buildKind('movies', indexerState.moviesNextPage);
+if (movieResult.pagesRead > 0) {
+  indexerState.moviesNextPage = movieResult.nextPage;
+  indexerState.moviesTotal = movieResult.sourceTotal || indexerState.moviesTotal;
+}
+
+let showResult = { items: [], pagesRead: 0, rateLimited: false, nextPage: indexerState.showsNextPage, lastPageRead: null, releasesRead: 0, sourceTotal: indexerState.showsTotal, sourceTotalPages: 0 };
 if (movieResult.rateLimited) {
-  console.warn('[catalog] C411 a limité la catégorie films ; les séries sont reportées au prochain cycle.');
+  console.warn('[catalog] C411 a limité les films ; les séries sont reportées au prochain cycle.');
 } else {
-  showResult = await buildKind('shows', indexerState.showsNextOffset);
-  if (showResult.pagesRead > 0) indexerState.showsNextOffset = showResult.nextOffset;
+  showResult = await buildKind('shows', indexerState.showsNextPage);
+  if (showResult.pagesRead > 0) {
+    indexerState.showsNextPage = showResult.nextPage;
+    indexerState.showsTotal = showResult.sourceTotal || indexerState.showsTotal;
+  }
 }
 
 const movies = mergeById(previous.movies, movieResult.items);
 const shows = mergeById(previous.shows, showResult.items);
 const pagesRead = movieResult.pagesRead + showResult.pagesRead;
 indexerState.updatedAt = new Date().toISOString();
-indexerState.lastMovieOffsetRead = movieResult.pagesRead ? movieResult.lastOffsetRead : null;
-indexerState.lastShowOffsetRead = showResult.pagesRead ? showResult.lastOffsetRead : null;
+indexerState.lastMoviePageRead = movieResult.pagesRead ? movieResult.lastPageRead : null;
+indexerState.lastShowPageRead = showResult.pagesRead ? showResult.lastPageRead : null;
 await fs.writeFile(INDEXER_STATE_FILE, `${JSON.stringify(indexerState, null, 2)}\n`, 'utf8');
-console.log(`[catalog] Pages lues: ${pagesRead}; publications distinctes lues: films=${movieResult.releasesRead}, séries=${showResult.releasesRead}; curseurs suivants: films=${indexerState.moviesNextOffset}, séries=${indexerState.showsNextOffset}.`);
+console.log(`[catalog] Pages lues: ${pagesRead}; publications distinctes lues: films=${movieResult.releasesRead}, séries=${showResult.releasesRead}; totaux C411: films=${indexerState.moviesTotal}, séries=${indexerState.showsTotal}; pages suivantes: films=${indexerState.moviesNextPage}, séries=${indexerState.showsNextPage}.`);
+
 if (pagesRead === 0) {
-  console.log('::notice::Aucune page C411 récupérée pendant ce cycle. Le catalogue existant est conservé sans modification.');
-  console.log('Réessayez au prochain cycle planifié ; aucune donnée existante n’a été supprimée.');
+  console.log('::notice::Aucune page C411 récupérée ; le catalogue existant est conservé.');
 } else {
   const nextContent = JSON.stringify({ schema: 1, movies, shows });
   const previousContent = JSON.stringify({ schema: 1, movies: previous.movies, shows: previous.shows });
   if (nextContent === previousContent) {
-    console.log('Catalogue inchangé après fusion ; le curseur a été avancé, aucun téléchargement côté application ne sera déclenché.');
+    console.log('Catalogue inchangé après fusion ; les curseurs ont été avancés.');
   } else {
     const generatedAt = new Date().toISOString();
     const version = `${Date.now()}`;
     const catalog = { schema: 1, generatedAt, movies, shows };
     const manifest = {
-      schema: 1, version, generatedAt, catalog: 'availability.json',
-      movieCount: movies.length, showCount: shows.length,
-      indexing: { pagesPerKindPerCycle: PAGES_PER_KIND, pageSize: PAGE_SIZE, moviesNextOffset: indexerState.moviesNextOffset, showsNextOffset: indexerState.showsNextOffset },
+      schema: 1,
+      version,
+      generatedAt,
+      catalog: 'availability.json',
+      movieCount: movies.length,
+      showCount: shows.length,
+      indexing: {
+        source: 'c411-native-json',
+        pageSize: PAGE_SIZE,
+        pagesPerKindPerCycle: PAGES_PER_KIND,
+        moviesTotal: indexerState.moviesTotal,
+        showsTotal: indexerState.showsTotal,
+        moviesNextPage: indexerState.moviesNextPage,
+        showsNextPage: indexerState.showsNextPage,
+      },
     };
     await fs.writeFile(path.join(OUT, 'availability.json'), `${JSON.stringify(catalog)}\n`, 'utf8');
     await fs.writeFile(path.join(OUT, 'manifest.json'), `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
@@ -392,5 +439,5 @@ if (pagesRead === 0) {
   }
 }
 if (movieResult.rateLimited || showResult.rateLimited) {
-  console.log('::warning::C411 a limité les requêtes. Les données récupérées sont conservées ; la suite sera traitée au prochain cycle.');
+  console.log('::warning::C411 a limité les requêtes. Les pages non récupérées seront reprises au prochain cycle.');
 }

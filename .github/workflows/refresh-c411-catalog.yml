@@ -15,7 +15,7 @@ concurrency:
 jobs:
   refresh:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -30,24 +30,23 @@ jobs:
         env:
           C411_API_KEY: ${{ secrets.C411_API_KEY }}
           TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
-          # C411 annonce une limite d'environ 15 requêtes/minute. 4,5 s entre appels
-          # laisse une marge. Jusqu'à 50 pages par catégorie ; arrêt au total C411 ou page vide.
-          # Le curseur conserve la progression si le total dépasse le plafond du cycle.
-          C411_INDEX_PAGES: '50'
+          # Native C411 listing: category 1, subcat 6 (Film) / 7 (Série TV).
+          # C411 currently clamps perPage to 10; 100 pages = up to 1,000 torrents per type/run.
+          C411_PAGES_PER_KIND: '100'
           C411_MIN_INTERVAL_MS: '4500'
           C411_MAX_429_RETRIES: '2'
           C411_RETRY_BASE_MS: '120000'
           C411_MAX_RETRY_WAIT_MS: '300000'
           TMDB_INDEX_LIMIT: '2500'
-          C411_INITIAL_OFFSET: '0'
+          C411_INITIAL_PAGE: '1'
       - name: Publish catalog snapshot
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add catalog/availability.json catalog/manifest.json catalog/indexer-state.json
           if git diff --cached --quiet; then
-            echo "Catalogue inchangé ou C411 temporairement limité ; le curseur de pagination est quand même conservé si une page a été lue."
+            echo "Catalogue inchangé ou C411 temporairement limité ; aucune publication nécessaire."
           else
-            git commit -m "chore(catalog): refresh shared C411 availability"
+            git commit -m "chore(catalog): refresh native C411 index"
             git push origin HEAD:main
           fi

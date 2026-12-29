@@ -1,8 +1,9 @@
 {
-  "schema": 1,
-  "moviesNextOffset": 0,
-  "showsNextOffset": 0,
-  "updatedAt": "2026-12-29T13:50:24.863Z",
-  "lastMovieOffsetRead": 2100,
-  "lastShowOffsetRead": 0
+    "moviesTotal":  0,
+    "source":  "c411-native-json",
+    "showsTotal":  0,
+    "schema":  2,
+    "showsNextPage":  1,
+    "moviesNextPage":  1,
+    "updatedAt":  null
 }
