@@ -1,0 +1,113 @@
+name: Probe C411 global deep pagination
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Probe pages beyond the advertised 100-page limit
+        env:
+          C411_API_KEY: ${{ secrets.C411_API_KEY }}
+        run: |
+          node --input-type=module <<'NODE'
+          const key = process.env.C411_API_KEY?.trim();
+          if (!key) throw new Error('C411_API_KEY is absent.');
+
+          const API_BASE = 'https://c411.org/api/';
+          const PAGE_SIZE = 100;
+          const requestedPages = [99, 100, 101, 102, 500, 800, 801];
+          const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+          let lastRequest = 0;
+
+          async function get(kind, page) {
+            const wait = 4300 - (Date.now() - lastRequest);
+            if (wait > 0) await pause(wait);
+
+            const url = new URL('torrents', API_BASE);
+            for (const [name, value] of Object.entries({
+              page,
+              perPage: PAGE_SIZE,
+              viewMode: 'flat',
+              category: 1,
+              subcat: kind === 'movies' ? 6 : 7,
+              sortBy: 'createdAt',
+              sortOrder: 'asc',
+            })) url.searchParams.set(name, String(value));
+
+            lastRequest = Date.now();
+            const response = await fetch(url, {
+              headers: {
+                Accept: 'application/json',
+                Authorization: `Bearer ${key}`,
+              },
+              signal: AbortSignal.timeout(30000),
+            });
+
+            if (!response.ok) {
+              console.log(`[${kind}] requestedPage=${page}; HTTP=${response.status}; body omitted.`);
+              return null;
+            }
+
+            const payload = await response.json();
+            if (!payload || !Array.isArray(payload.data) || !payload.meta) {
+              console.log(`[${kind}] requestedPage=${page}; HTTP=200; unexpected response shape.`);
+              return null;
+            }
+
+            const rows = payload.data;
+            const ids = rows.map(row => String(row?.id ?? '').trim());
+            const nonemptyIds = ids.filter(Boolean);
+            const uniqueIds = new Set(nonemptyIds);
+            const firstDate = rows[0]?.createdAt || '';
+            const lastDate = rows.at(-1)?.createdAt || '';
+            console.log(
+              `[${kind}] requestedPage=${page}; metaPage=${payload.meta.page ?? '?'}; ` +
+              `metaTotal=${payload.meta.total ?? payload.meta.totalTorrents ?? '?'}; ` +
+              `metaTotalPages=${payload.meta.totalPages ?? '?'}; metaPerPage=${payload.meta.perPage ?? '?'}; ` +
+              `rows=${rows.length}; nonemptyIds=${nonemptyIds.length}; uniqueIds=${uniqueIds.size}; ` +
+              `firstCreatedAt=${firstDate || 'none'}; lastCreatedAt=${lastDate || 'none'}`
+            );
+            return { rows, ids: nonemptyIds, meta: payload.meta };
+          }
+
+          for (const kind of ['movies', 'shows']) {
+            console.log(`--- ${kind}: global listing, createdAt ASC, perPage=${PAGE_SIZE} ---`);
+            const sampled = new Map();
+            for (const page of requestedPages) {
+              const result = await get(kind, page);
+              if (result) sampled.set(page, result);
+            }
+
+            const seen = new Set();
+            let crossPageDuplicates = 0;
+            for (const [page, result] of sampled) {
+              for (const id of result.ids) {
+                if (seen.has(id)) crossPageDuplicates++;
+                else seen.add(id);
+              }
+            }
+            console.log(`[${kind}] sampledPages=${[...sampled.keys()].join(',')}; crossPageDuplicateIds=${crossPageDuplicates}.`);
+
+            const p100 = sampled.get(100);
+            const p101 = sampled.get(101);
+            const p801 = sampled.get(801);
+            if (p100 && p101) {
+              const overlap = p100.ids.filter(id => p101.ids.includes(id)).length;
+              console.log(`[${kind}] page100To101Overlap=${overlap}; page101HasRows=${p101.rows.length > 0};`);
+            }
+            if (p801) console.log(`[${kind}] page801HasRows=${p801.rows.length > 0};`);
+          }
+
+          console.log('Probe complete. No catalogue files were generated or published.');
+          NODE
