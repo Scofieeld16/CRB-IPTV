@@ -3,7 +3,7 @@ name: Refresh CRB shared C411 catalog
 on:
   workflow_dispatch:
   schedule:
-    - cron: '17 */6 * * *'
+    - cron: '17 * * * *'
 
 permissions:
   contents: write
@@ -15,7 +15,7 @@ concurrency:
 jobs:
   refresh:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 45
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -30,15 +30,16 @@ jobs:
         env:
           C411_API_KEY: ${{ secrets.C411_API_KEY }}
           TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
-          # Un bloc de 100 résultats par catégorie et par cycle.
-          # Les offsets sont conservés dans catalog/indexer-state.json : le scan avance
-          # progressivement dans les milliers de publications C411 sans refaire la même page.
-          C411_INDEX_PAGES: '1'
-          C411_MIN_INTERVAL_MS: '30000'
+          # C411 annonce une limite d'environ 15 requêtes/minute. 4,5 s entre appels
+          # laisse une marge. Jusqu'à 50 pages par catégorie ; arrêt au total C411 ou page vide.
+          # Le curseur conserve la progression si le total dépasse le plafond du cycle.
+          C411_INDEX_PAGES: '50'
+          C411_MIN_INTERVAL_MS: '4500'
           C411_MAX_429_RETRIES: '2'
           C411_RETRY_BASE_MS: '120000'
           C411_MAX_RETRY_WAIT_MS: '300000'
-          TMDB_INDEX_LIMIT: '100'
+          TMDB_INDEX_LIMIT: '2500'
+          C411_INITIAL_OFFSET: '0'
       - name: Publish catalog snapshot
         run: |
           git config user.name "github-actions[bot]"

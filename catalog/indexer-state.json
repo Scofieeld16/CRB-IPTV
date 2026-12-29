@@ -1,8 +1,1 @@
-{
-  "schema": 1,
-  "moviesNextOffset": 200,
-  "showsNextOffset": 200,
-  "updatedAt": "2026-12-29T13:33:18.678Z",
-  "lastMovieOffsetRead": 100,
-  "lastShowOffsetRead": 100
-}
+{"updatedAt":null,"showsNextOffset":0,"schema":1,"moviesNextOffset":0}

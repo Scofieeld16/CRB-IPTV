@@ -17,13 +17,14 @@ const envInt = (name, fallback, min = 0, max = 1_000_000) => {
   return Number.isFinite(value) ? Math.min(max, Math.max(min, value)) : fallback;
 };
 
-// C411 limite les appels par clé. On privilégie peu de pages et un espacement large.
-const PAGES_PER_KIND = envInt('C411_INDEX_PAGES', 1, 1, 5);
-const C411_MIN_INTERVAL_MS = envInt('C411_MIN_INTERVAL_MS', 30_000, 5_000, 300_000);
+// C411 autorise environ 15 requêtes/minute ; 4,5 s entre appels reste sous cette limite.
+// Jusqu’à 50 pages sont traitées par catégorie et par cycle ; le curseur reprend si nécessaire.
+const PAGES_PER_KIND = envInt('C411_INDEX_PAGES', 50, 1, 50);
+const C411_MIN_INTERVAL_MS = envInt('C411_MIN_INTERVAL_MS', 4_500, 4_100, 300_000);
 const C411_MAX_429_RETRIES = envInt('C411_MAX_429_RETRIES', 2, 0, 4);
 const C411_RETRY_BASE_MS = envInt('C411_RETRY_BASE_MS', 120_000, 10_000, 600_000);
 const C411_MAX_RETRY_WAIT_MS = envInt('C411_MAX_RETRY_WAIT_MS', 300_000, 10_000, 900_000);
-const MAX_TMDB_LOOKUPS = envInt('TMDB_INDEX_LIMIT', 100, 1, 250);
+const MAX_TMDB_LOOKUPS = envInt('TMDB_INDEX_LIMIT', 2500, 1, 2500);
 // L'ancien index a déjà traité la première page (offset 0) : démarrer à 100 évite de la relire.
 const INITIAL_OFFSET = envInt('C411_INITIAL_OFFSET', PAGE_SIZE, 0, 1_000_000);
 const MAX_CATALOG_ITEMS = 5_000;
@@ -121,7 +122,7 @@ async function fetchC411(kind, offset) {
     }
     const url = new URL(C411_ENDPOINT);
     url.searchParams.set('apikey', C411_API_KEY);
-    url.searchParams.set('t', 'search');
+    url.searchParams.set('t', kind === 'movies' ? 'movie' : 'tvsearch');
     url.searchParams.set('cat', kind === 'movies' ? '2000' : '5000');
     url.searchParams.set('limit', String(PAGE_SIZE));
     url.searchParams.set('offset', String(offset));
@@ -349,7 +350,7 @@ function mergeById(previous, current) {
 await fs.mkdir(OUT, { recursive: true });
 const previous = await readPreviousCatalog();
 const indexerState = await readIndexerState();
-console.log(`Construction du catalogue commun C411 (${PAGES_PER_KIND} page(s)/catégorie/cycle, curseurs films=${indexerState.moviesNextOffset}, séries=${indexerState.showsNextOffset}, intervalle ${C411_MIN_INTERVAL_MS / 1_000} s)…`);
+console.log(`Construction du catalogue commun C411 (${PAGES_PER_KIND} page(s)/catégorie/cycle, plafond ${PAGES_PER_KIND * PAGE_SIZE} publications/catégorie, arrêt au total C411 ou page vide, curseurs films=${indexerState.moviesNextOffset}, séries=${indexerState.showsNextOffset}, intervalle ${C411_MIN_INTERVAL_MS / 1_000} s)…`);
 const movieResult = await buildKind('movies', indexerState.moviesNextOffset);
 if (movieResult.pagesRead > 0) indexerState.moviesNextOffset = movieResult.nextOffset;
 let showResult = { items: [], pagesRead: 0, rateLimited: false, nextOffset: indexerState.showsNextOffset, releasesRead: 0 };
