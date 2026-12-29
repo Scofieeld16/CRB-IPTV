@@ -41,10 +41,23 @@ function parseTorznab(xml) {
       const value = attr(tag, 'value');
       if (name && value) attributes[name] = value;
     }
+    const readTag = name => {
+      const tagPattern = new RegExp(`<(?:(?:[\\w.-]+):)?${name}(?:\\s[^>]*)?>([\\s\\S]*?)<\\/(?:(?:[\\w.-]+):)?${name}>`, "i");
+      const match = block.match(tagPattern);
+      return decodeXml((match?.[1] || "").replace(/<!\[CDATA\[|\]\]>/g, "").trim());
+    };
+    const guid = readTag("guid");
+    const link = readTag("link");
+    const itemId = readTag("id");
+    const infohash = attributes.infohash || attributes.btih || attributes.info_hash || "";
+    const tmdbId = Number(attributes.tmdbid || attributes.tmdb_id || 0) || 0;
+    const strongId = String(infohash || guid || itemId || link).trim();
     rows.push({
       title,
-      tmdbId: Number(attributes.tmdbid || attributes.tmdb_id || 0) || 0,
+      tmdbId,
       seeders: Number(attributes.seeders || 0) || 0,
+      publicationId: strongId,
+      publicationIdStrong: Boolean(strongId),
     });
   }
   return rows;
@@ -179,9 +192,31 @@ async function mapPool(items, limit, fn) {
 
 async function buildKind(kind) {
   const releasesByKey = new Map();
+  const seenPublicationIds = new Set();
+  const seenPageSignatures = new Set();
+  let consecutiveRepeatedPages = 0;
+
   for (let page = 0; MAX_PAGES_PER_KIND === 0 || page < MAX_PAGES_PER_KIND; page++) {
     const rows = await fetchC411(kind, page * PAGE_SIZE);
-    console.log(`[catalog] ${kind}: page ${page + 1}, offset ${page * PAGE_SIZE}, ${rows.length} publications`);
+    const stableRows = rows.filter(row => row.publicationIdStrong && row.publicationId);
+    let newPublications = 0;
+    let duplicatePublications = 0;
+
+    for (const row of stableRows) {
+      if (seenPublicationIds.has(row.publicationId)) {
+        duplicatePublications++;
+      } else {
+        seenPublicationIds.add(row.publicationId);
+        newPublications++;
+      }
+    }
+
+    const pageSignature = rows.map(row => row.publicationIdStrong && row.publicationId ? "id:" + row.publicationId : "fallback:" + norm(row.title) + "|" + row.tmdbId).sort().join("||");
+    const repeatedPage = seenPageSignatures.has(pageSignature);
+    seenPageSignatures.add(pageSignature);
+    const unidentified = rows.length - stableRows.length;
+    console.log(`[catalog] ${kind}: page ${page + 1}, offset ${page * PAGE_SIZE}, ${rows.length} publications, ${newPublications} nouvelles, ${duplicatePublications} doublons, ${unidentified} sans ID stable, ${seenPublicationIds.size} ID uniques.`);
+
     for (const row of rows) {
       const parsed = parseRelease(row.title, kind);
       if (!parsed.normalized) continue;
@@ -194,11 +229,28 @@ async function buildKind(kind) {
         current.multi ||= parsed.multi;
         current.isSeasonPack ||= parsed.isSeasonPack;
       } else {
-        releasesByKey.set(key, { ...row, key, seeders: Number(row.seeders || 0), french: parsed.french, english: parsed.english, multi: parsed.multi, isSeasonPack: parsed.isSeasonPack });
+        const releaseData = { ...row };
+        delete releaseData.publicationId;
+        delete releaseData.publicationIdStrong;
+        releasesByKey.set(key, { ...releaseData, key, seeders: Number(row.seeders || 0), french: parsed.french, english: parsed.english, multi: parsed.multi, isSeasonPack: parsed.isSeasonPack });
       }
     }
+
+    if (rows.length === PAGE_SIZE && repeatedPage) {
+      consecutiveRepeatedPages++;
+      console.warn(`[catalog] ATTENTION: page ${page + 1} page identique a une page precedente (${consecutiveRepeatedPages}/2).`);
+    } else {
+      consecutiveRepeatedPages = 0;
+    }
+
+    if (consecutiveRepeatedPages >= 2) {
+      console.warn(`[catalog] ARRET DE SECURITE: C411 semble repeter les pages pour ${kind}.`);
+      throw new Error("C411 pagination suspecte : deux pages consecutives identiques detectees pour " + kind + ". Catalogue non publie.");
+    }
+
     if (rows.length < PAGE_SIZE) break;
   }
+
   const releases = [...releasesByKey.values()];
   console.log(`[catalog] ${kind}: ${releases.length} titres uniques collectés depuis C411.`);
   const candidates = MAX_TMDB_LOOKUPS > 0 ? releases.slice(0, MAX_TMDB_LOOKUPS) : releases;
